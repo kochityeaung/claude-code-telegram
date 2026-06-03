@@ -98,6 +98,9 @@ class ClaudeCodeBot:
         # Register handlers
         self._register_handlers()
 
+        from .features.music import register_music
+        register_music(self.app)
+
         # Add middleware
         self._add_middleware()
 

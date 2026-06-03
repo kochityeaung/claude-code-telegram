@@ -9,6 +9,19 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from ...config.settings import Settings
 from .html_format import escape_html, markdown_to_telegram_html
 
+try:
+    import telegramify_markdown  # type: ignore[import-untyped]
+except Exception:  # pragma: no cover - optional dependency
+    telegramify_markdown = None
+
+
+_MDV2_SPECIAL_RE = re.compile(r"([_*\[\]()~`>#+\-=|{}.!\\])")
+
+
+def escape_markdownv2(text: str) -> str:
+    """Escape every Telegram MarkdownV2 special char (literal, no formatting)."""
+    return _MDV2_SPECIAL_RE.sub(r"\\\1", text or "")
+
 
 @dataclass
 class FormattedMessage:
@@ -37,35 +50,68 @@ class ResponseFormatter:
     def format_claude_response(
         self, text: str, context: Optional[dict] = None
     ) -> List[FormattedMessage]:
-        """Enhanced formatting with context awareness and semantic chunking."""
-        # Clean and prepare text
-        text = self._clean_text(text)
+        """Format an agent reply as Telegram MarkdownV2.
 
-        # Check if we need semantic chunking (for complex content)
-        if self._should_use_semantic_chunking(text):
-            # Use enhanced semantic chunking for complex content
-            chunks = self._semantic_chunk(text, context)
-            messages = []
-            for chunk in chunks:
-                formatted = self._format_chunk(chunk)
-                messages.extend(formatted)
+        Converts Claude's standard Markdown into properly escaped MarkdownV2
+        via telegramify-markdown, then splits into Telegram-sized chunks.
+        """
+        # Collapse excessive blank lines
+        cleaned = re.sub(r"\n{3,}", "\n\n", text or "").strip()
+        if not cleaned:
+            return [
+                FormattedMessage(
+                    "_\\(No content to display\\)_", parse_mode="MarkdownV2"
+                )
+            ]
+
+        # Convert standard Markdown -> escaped Telegram MarkdownV2.
+        if telegramify_markdown is not None:
+            try:
+                converted = telegramify_markdown.markdownify(cleaned)
+            except Exception:
+                # Last resort: escape everything so the message still sends.
+                converted = escape_markdownv2(cleaned)
         else:
-            # Use original simple formatting for basic content
-            text = self._format_code_blocks(text)
-            messages = self._split_message(text)
+            converted = escape_markdownv2(cleaned)
+
+        messages = [
+            FormattedMessage(chunk, parse_mode="MarkdownV2")
+            for chunk in self._split_markdownv2(converted)
+            if chunk and chunk.strip()
+        ]
 
         # Add context-aware quick actions to the last message
         if messages and self.settings.enable_quick_actions:
             messages[-1].reply_markup = self._get_contextual_keyboard(context)
 
-        # Filter out any empty messages produced by formatting/splitting
-        messages = [m for m in messages if m.text and m.text.strip()]
+        return messages or [
+            FormattedMessage("_\\(No content to display\\)_", parse_mode="MarkdownV2")
+        ]
 
-        return (
-            messages
-            if messages
-            else [FormattedMessage("<i>(No content to display)</i>")]
-        )
+    def _split_markdownv2(self, text: str) -> List[str]:
+        """Split a MarkdownV2 string into <=limit chunks without breaking fences."""
+        limit = self.max_message_length
+        if len(text) <= limit:
+            return [text]
+
+        chunks: List[str] = []
+        current: List[str] = []
+        current_len = 0
+        in_fence = False
+
+        for line in text.split("\n"):
+            if line.lstrip().startswith("```"):
+                in_fence = not in_fence
+            add = len(line) + 1
+            if current_len + add > limit and current and not in_fence:
+                chunks.append("\n".join(current))
+                current, current_len = [], 0
+            current.append(line)
+            current_len += add
+
+        if current:
+            chunks.append("\n".join(current))
+        return chunks
 
     def _should_use_semantic_chunking(self, text: str) -> bool:
         """Determine if semantic chunking is needed."""

@@ -256,6 +256,7 @@ class ClaudeSDKManager:
             os.environ["ANTHROPIC_API_KEY"] = config.anthropic_api_key_str
             logger.info("Using provided API key for Claude SDK authentication")
         else:
+            os.environ.pop("ANTHROPIC_API_KEY", None)  # Enforce OAuth — prevent shell-level key from leaking in
             logger.info("No API key provided, using existing Claude CLI authentication")
 
     def _is_retryable_error(self, exc: BaseException) -> bool:

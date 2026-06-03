@@ -1,6 +1,10 @@
 """Command handlers for bot operations."""
 
 import os
+import pty
+import re
+import select
+import subprocess
 import signal
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1275,3 +1279,137 @@ def _escape_markdown(text: str) -> str:
     Legacy name kept for compatibility with callers; actually escapes HTML.
     """
     return escape_html(text)
+
+
+async def login_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /login command — re-authenticate Claude Code OAuth session via Telegram.
+    Spawns `claude auth login` inside a PTY so the CLI thinks it has a terminal,
+    captures the OAuth URL it prints, and sends it to the user as a clickable link.
+    After the user authorises (or after a timeout), reports back via `claude auth status`.
+    """
+    import asyncio
+    import os
+    import pty
+    import re
+    import select
+    import subprocess
+    CLAUDE_BIN = "/Users/jae/.local/bin/claude"
+    TIMEOUT_URL = 30    # seconds to wait for the URL to appear
+    TIMEOUT_AUTH = 300  # seconds to wait for the user to complete auth
+    audit_logger: AuditLogger = context.bot_data.get("audit_logger")
+    user_id = update.effective_user.id
+    status_msg = await update.message.reply_text(
+        "🔑 <b>Starting Claude Code authentication…</b>",
+        parse_mode="HTML",
+    )
+    loop = asyncio.get_running_loop()
+    def _run_login_and_capture_url():
+        """Blocking: spawn claude auth login in a PTY, return the OAuth URL (or None)."""
+        master_fd, slave_fd = pty.openpty()
+        try:
+            proc = subprocess.Popen(
+                [CLAUDE_BIN, "auth", "login"],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                close_fds=True,
+            )
+            os.close(slave_fd)
+            buf = b""
+            deadline = __import__("time").time() + TIMEOUT_URL
+            url_pattern = re.compile(rb"https?://[^\s\x1b]+")
+            while __import__("time").time() < deadline:
+                r, _, _ = select.select([master_fd], [], [], 0.5)
+                if r:
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                        buf += chunk
+                    except OSError:
+                        break
+                # Search for URL in accumulated buffer
+                # Strip ANSI escape codes first
+                clean = re.sub(rb"\x1b\[[0-9;]*[mABCDEFGHJKSTfhilmnprsu]", b"", buf)
+                match = url_pattern.search(clean)
+                if match:
+                    url = match.group(0).decode("utf-8", errors="replace").rstrip(").,;")
+                    return url, proc, master_fd
+                if proc.poll() is not None:
+                    break
+            return None, proc, master_fd
+        except Exception:
+            try:
+                os.close(slave_fd)
+            except Exception:
+                pass
+            return None, None, master_fd
+    # Run the blocking PTY spawn in a thread executor
+    url, proc, master_fd = await loop.run_in_executor(None, _run_login_and_capture_url)
+    if not url:
+        try:
+            os.close(master_fd)
+        except Exception:
+            pass
+        if proc:
+            proc.terminate()
+        await status_msg.edit_text(
+            "❌ <b>Authentication Failed</b>\n\n"
+            "Could not capture the OAuth URL from <code>claude auth login</code>.\n"
+            "Try running it manually in your terminal.",
+            parse_mode="HTML",
+        )
+        if audit_logger:
+            await audit_logger.log_command(user_id, "login", [], False)
+        return
+    # Send the URL to the user
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    keyboard = [[InlineKeyboardButton("🌐 Open in Browser", url=url)]]
+    await status_msg.edit_text(
+        "🔑 <b>Claude Code Login</b>\n\n"
+        "Open the link below to authenticate, then come back — I'll confirm once it's done:\n\n"
+        f'<a href="{url}">{url}</a>',
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        disable_web_page_preview=True,
+    )
+    # Wait for the auth process to finish (user completes browser flow)
+    def _wait_for_proc():
+        try:
+            proc.wait(timeout=TIMEOUT_AUTH)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+        try:
+            os.close(master_fd)
+        except Exception:
+            pass
+    await loop.run_in_executor(None, _wait_for_proc)
+    # Check auth status
+    def _check_auth_status():
+        try:
+            result = subprocess.run(
+                [CLAUDE_BIN, "auth", "status"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            return (result.returncode == 0, (result.stdout + result.stderr).strip())
+        except Exception as e:
+            return False, str(e)
+    success, status_output = await loop.run_in_executor(None, _check_auth_status)
+    if success:
+        await update.message.reply_text(
+            "✅ <b>Authentication Successful</b>\n\n"
+            f"<code>{escape_html(status_output[:300])}</code>",
+            parse_mode="HTML",
+        )
+        if audit_logger:
+            await audit_logger.log_command(user_id, "login", [], True)
+    else:
+        await update.message.reply_text(
+            "⚠️ <b>Authentication Status Unknown</b>\n\n"
+            "The login process finished but auth status check returned:\n\n"
+            f"<code>{escape_html(status_output[:300])}</code>",
+            parse_mode="HTML",
+        )
+        if audit_logger:
+            await audit_logger.log_command(user_id, "login", [], False)
+
